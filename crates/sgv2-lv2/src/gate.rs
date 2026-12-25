@@ -33,7 +33,7 @@
 //! the program passes as before. The ramp only ever attenuates, so it can
 //! never drive the speakers harder than the program would.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -57,32 +57,42 @@ pub struct Grant {
 
 #[derive(Default)]
 pub struct Shared {
-    known: AtomicBool,
-    granted: AtomicBool,
-    epoch: AtomicU32,
+    /// Packed `(known, granted, epoch)` so the real-time thread reads a
+    /// consistent snapshot in a single atomic load:
+    /// bit 0 = `known`, bit 1 = `granted`, bits 32..64 = `epoch`.
+    state: AtomicU64,
     stop: AtomicBool,
 }
 
 impl Shared {
+    const KNOWN: u64 = 1 << 0;
+    const GRANTED: u64 = 1 << 1;
+
     /// Real time.
     #[inline]
     pub fn load(&self) -> Grant {
-        let known = self.known.load(Ordering::Acquire);
-        Grant { known, granted: self.granted.load(Ordering::Relaxed), epoch: self.epoch.load(Ordering::Relaxed) }
+        let bits = self.state.load(Ordering::Acquire);
+        Grant { known: bits & Self::KNOWN != 0, granted: bits & Self::GRANTED != 0, epoch: (bits >> 32) as u32 }
     }
 
     /// The control read `granted`; `changed`: after a change event.
     pub fn set(&self, granted: bool, changed: bool) {
-        self.granted.store(granted, Ordering::Relaxed);
-        if changed {
-            self.epoch.fetch_add(1, Ordering::Relaxed);
+        let flags = Self::KNOWN | if granted { Self::GRANTED } else { 0 };
+        let mut cur = self.state.load(Ordering::Relaxed);
+        loop {
+            let epoch = (cur >> 32) as u32;
+            let next = if changed { epoch.wrapping_add(1) } else { epoch };
+            let val = flags | (u64::from(next) << 32);
+            match self.state.compare_exchange_weak(cur, val, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
-        self.known.store(true, Ordering::Release);
     }
 
     /// The control is gone (card removed, watcher stopped): no gate.
     pub fn lost(&self) {
-        self.known.store(false, Ordering::Release);
+        self.state.fetch_and(!(Self::KNOWN | Self::GRANTED), Ordering::Release);
     }
 }
 
@@ -690,7 +700,42 @@ mod tests {
         s.set(true, true);
         assert_eq!(s.load(), Grant { known: true, granted: true, epoch: 2 });
         s.lost();
-        assert!(!s.load().known);
+        assert_eq!(s.load(), Grant { known: false, granted: false, epoch: 2 });
+    }
+
+    #[test]
+    fn shared_state_wraps_epoch_without_corrupting_flags() {
+        let s = Shared::default();
+        s.state.store(Shared::KNOWN | Shared::GRANTED | (u64::from(u32::MAX) << 32), Ordering::Relaxed);
+        s.set(false, true);
+        assert_eq!(s.load(), Grant { known: true, granted: false, epoch: 0 });
+        s.set(true, false);
+        assert_eq!(s.load(), Grant { known: true, granted: true, epoch: 0 });
+    }
+
+    #[test]
+    fn shared_load_never_tears_granted_and_epoch() {
+        let s = Arc::new(Shared::default());
+        s.set(true, false);
+        let done = Arc::new(AtomicBool::new(false));
+        let w = Arc::clone(&s);
+        let w_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 1..=200_000u32 {
+                w.set(i % 2 == 0, true);
+            }
+            w_done.store(true, Ordering::Release);
+        });
+        let mut prev_epoch = 0u32;
+        while !done.load(Ordering::Acquire) {
+            let g = s.load();
+            assert!(g.known);
+            assert_eq!(g.granted, g.epoch % 2 == 0, "torn grant snapshot: {g:?}");
+            assert!(g.epoch >= prev_epoch, "epoch regressed: {prev_epoch} -> {}", g.epoch);
+            prev_epoch = g.epoch;
+        }
+        writer.join().unwrap();
+        assert_eq!(s.load(), Grant { known: true, granted: true, epoch: 200_000 });
     }
 
     #[cfg(target_os = "linux")]
